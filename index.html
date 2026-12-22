@@ -215,15 +215,19 @@
       if (env.salt !== saved.salt) {
         try { localStorage.removeItem(STORAGE_KEY); sessionStorage.removeItem(STORAGE_KEY); } catch (_) {}
         unlockBtn.disabled = false;
-        statusLine.textContent = '';
+        statusLine.textContent = 'Passphrase updated — please enter passphrase.';
         return;
       }
       const aesKey = await crypto.subtle.importKey(
         'raw', b64ToBytes(saved.keyB64), { name: 'AES-GCM' }, false, ['decrypt']
       );
       await decryptAndMount(aesKey, env);
-    } catch (_) {
-      try { localStorage.removeItem(STORAGE_KEY); sessionStorage.removeItem(STORAGE_KEY); } catch (_) {}
+    } catch (err) {
+      // Only wipe saved key on actual wrong-key decryption failure, NEVER on transient network errors
+      const msg = String(err && err.message || '');
+      if (msg.includes('Incorrect passphrase') || (err && err.name === 'OperationError')) {
+        try { localStorage.removeItem(STORAGE_KEY); sessionStorage.removeItem(STORAGE_KEY); } catch (_) {}
+      }
       unlockBtn.disabled = false;
       statusLine.textContent = '';
     }
