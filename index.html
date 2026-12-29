@@ -75,6 +75,13 @@
   .unlock-btn:hover { background: var(--accent-hover); }
   .unlock-btn:active { transform: scale(0.99); }
   .unlock-btn:disabled { opacity: 0.65; cursor: wait; }
+  .retry-btn {
+    display: none; width: 100%; padding: 11px 16px; border-radius: 12px;
+    border: 1.5px solid var(--accent); background: #eef5f2; color: var(--accent);
+    font-size: 14px; font-weight: 600; cursor: pointer; transition: background .15s;
+  }
+  .retry-btn:hover { background: #e0ede7; }
+  .retry-btn.show { display: block; }
   .err-box {
     display: none; padding: 10px 12px; border-radius: 10px;
     background: var(--danger-bg); color: var(--danger); font-size: 13px; font-weight: 500;
@@ -94,9 +101,10 @@
       <h1>Private Family Archive</h1>
       <p>End-to-end encrypted archive. Enter the household passphrase to decrypt locally in your browser.</p>
     </div>
-    <form class="gate-form" id="unlockForm" autocomplete="off">
+    <form class="gate-form" id="unlockForm" action="./" method="post" autocomplete="on">
+      <input type="text" name="username" value="archive" autocomplete="username" readonly tabindex="-1" aria-hidden="true" style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;overflow:hidden" />
       <div class="field-wrap">
-        <input id="passInput" class="pw-input" type="password" placeholder="Enter passphrase" autocomplete="current-password" required />
+        <input id="passInput" name="password" class="pw-input" type="password" placeholder="Enter passphrase" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" required />
         <button type="button" class="pw-toggle" id="pwToggle">Show</button>
       </div>
       <label class="remember-row">
@@ -104,6 +112,7 @@
         <span>Remember unlock key on this device</span>
       </label>
       <div id="errBox" class="err-box" role="alert"></div>
+      <button type="button" class="retry-btn" id="retryBtn">Retry Saved Unlock</button>
       <button type="submit" class="unlock-btn" id="unlockBtn">Unlock Archive</button>
       <div id="statusLine" class="status-line"></div>
     </form>
@@ -117,11 +126,14 @@
 (function () {
   const VAULT_URL = './archive-vault.json';
   const STORAGE_KEY = 'familyArchive.vaultKey.v1';
+  const IDB_NAME = 'familyArchiveVaultDB';
+  const IDB_STORE = 'kv';
 
   const form = document.getElementById('unlockForm');
   const passInput = document.getElementById('passInput');
   const pwToggle = document.getElementById('pwToggle');
   const rememberChk = document.getElementById('rememberChk');
+  const retryBtn = document.getElementById('retryBtn');
   const unlockBtn = document.getElementById('unlockBtn');
   const errBox = document.getElementById('errBox');
   const statusLine = document.getElementById('statusLine');
@@ -140,6 +152,82 @@
   function clearErr() {
     errBox.classList.remove('show');
     errBox.textContent = '';
+  }
+  function openKeyDB() {
+    return new Promise((resolve, reject) => {
+      if (typeof indexedDB === 'undefined') { reject(new Error('No IndexedDB')); return; }
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error('IDB open failed'));
+    });
+  }
+  async function idbGet(key) {
+    try {
+      const db = await openKeyDB();
+      return await new Promise((resolve) => {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const req = tx.objectStore(IDB_STORE).get(key);
+        req.onsuccess = () => { db.close(); resolve(req.result || null); };
+        req.onerror = () => { db.close(); resolve(null); };
+      });
+    } catch (_) { return null; }
+  }
+  async function idbSet(key, val) {
+    try {
+      const db = await openKeyDB();
+      await new Promise((resolve) => {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).put(val, key);
+        tx.oncomplete = tx.onerror = tx.onabort = () => { db.close(); resolve(); };
+      });
+    } catch (_) {}
+  }
+  async function idbDel(key) {
+    try {
+      const db = await openKeyDB();
+      await new Promise((resolve) => {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).delete(key);
+        tx.oncomplete = tx.onerror = tx.onabort = () => { db.close(); resolve(); };
+      });
+    } catch (_) {}
+  }
+  async function loadSavedKey() {
+    let raw = null;
+    try { raw = localStorage.getItem(STORAGE_KEY) || sessionStorage.getItem(STORAGE_KEY); } catch (_) {}
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.keyB64 && parsed.salt) return parsed;
+      } catch (_) {}
+    }
+    const idbVal = await idbGet(STORAGE_KEY);
+    if (idbVal && idbVal.keyB64 && idbVal.salt) {
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(idbVal)); } catch (_) {}
+      return idbVal;
+    }
+    return null;
+  }
+  async function saveKey(obj, remember) {
+    const str = JSON.stringify(obj);
+    if (remember) {
+      try { localStorage.setItem(STORAGE_KEY, str); sessionStorage.removeItem(STORAGE_KEY); } catch (_) {}
+      await idbSet(STORAGE_KEY, obj);
+      if (navigator.storage && typeof navigator.storage.persist === 'function') {
+        navigator.storage.persist().catch(() => {});
+      }
+    } else {
+      try { sessionStorage.setItem(STORAGE_KEY, str); localStorage.removeItem(STORAGE_KEY); } catch (_) {}
+      await idbDel(STORAGE_KEY);
+    }
+  }
+  async function clearSavedKey() {
+    try { localStorage.removeItem(STORAGE_KEY); sessionStorage.removeItem(STORAGE_KEY); } catch (_) {}
+    await idbDel(STORAGE_KEY);
   }
   function b64ToBytes(b64) {
     const bin = atob(b64);
@@ -165,11 +253,16 @@
   }
 
   let cachedEnvelope = null;
-  async function fetchEnvelope() {
-    if (cachedEnvelope) return cachedEnvelope;
+  async function fetchEnvelope(forceRefresh) {
+    if (cachedEnvelope && !forceRefresh) return cachedEnvelope;
+    cachedEnvelope = null;
     const resp = await fetch(VAULT_URL, { cache: 'no-cache' });
     if (!resp.ok) throw new Error('Could not fetch encrypted vault file (' + resp.status + ').');
-    cachedEnvelope = await resp.json();
+    const parsed = await resp.json();
+    if (!parsed || !parsed.ct || !parsed.iv || !parsed.salt) {
+      throw new Error('Encrypted vault payload was incomplete.');
+    }
+    cachedEnvelope = parsed;
     return cachedEnvelope;
   }
 
@@ -201,21 +294,19 @@
     document.close();
   }
 
-  async function tryAutoUnlock() {
-    let saved = null;
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY) || sessionStorage.getItem(STORAGE_KEY);
-      if (raw) saved = JSON.parse(raw);
-    } catch (_) {}
-    if (!saved || !saved.keyB64 || !saved.salt) return;
+  async function tryAutoUnlock(forceRefresh) {
+    const saved = await loadSavedKey();
+    if (!saved) return;
+    clearErr();
+    retryBtn.classList.remove('show');
     try {
       unlockBtn.disabled = true;
       statusLine.textContent = 'Restoring remembered session…';
-      const env = await fetchEnvelope();
+      const env = await fetchEnvelope(!!forceRefresh);
       if (env.salt !== saved.salt) {
-        try { localStorage.removeItem(STORAGE_KEY); sessionStorage.removeItem(STORAGE_KEY); } catch (_) {}
+        await clearSavedKey();
         unlockBtn.disabled = false;
-        statusLine.textContent = 'Passphrase updated — please enter passphrase.';
+        showErr('Passphrase was rotated. Please enter the updated passphrase.');
         return;
       }
       const aesKey = await crypto.subtle.importKey(
@@ -223,19 +314,27 @@
       );
       await decryptAndMount(aesKey, env);
     } catch (err) {
-      // Only wipe saved key on actual wrong-key decryption failure, NEVER on transient network errors
+      // Only wipe saved key on actual wrong-key decryption failure, NEVER on transient network/cache errors
       const msg = String(err && err.message || '');
       if (msg.includes('Incorrect passphrase') || (err && err.name === 'OperationError')) {
-        try { localStorage.removeItem(STORAGE_KEY); sessionStorage.removeItem(STORAGE_KEY); } catch (_) {}
+        await clearSavedKey();
+        showErr('Saved unlock key no longer matches this vault. Please enter the passphrase.');
+      } else {
+        showErr('Could not load encrypted vault (' + (msg || 'network error') + '). Your unlock key is still saved on this device.');
+        retryBtn.classList.add('show');
       }
       unlockBtn.disabled = false;
-      statusLine.textContent = '';
     }
   }
+
+  retryBtn.addEventListener('click', () => {
+    tryAutoUnlock(true);
+  });
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     clearErr();
+    retryBtn.classList.remove('show');
     const pass = (passInput.value || '').trim();
     if (!pass) { showErr('Please enter the passphrase.'); return; }
     if (!window.crypto || !window.crypto.subtle) {
@@ -245,7 +344,7 @@
     unlockBtn.disabled = true;
     try {
       statusLine.textContent = 'Loading encrypted vault…';
-      const env = await fetchEnvelope();
+      const env = await fetchEnvelope(false);
       statusLine.textContent = 'Deriving decryption key…';
       const baseKey = await crypto.subtle.importKey(
         'raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']
@@ -264,8 +363,7 @@
       );
       // Verify decryption BEFORE saving key to storage
       const rawKey = new Uint8Array(await crypto.subtle.exportKey('raw', aesKey));
-      const storeVal = JSON.stringify({ salt: env.salt, keyB64: bytesToB64(rawKey) });
-      // Test decrypt first via decryptAndMount; save key just before document.write
+      const storeObj = { salt: env.salt, keyB64: bytesToB64(rawKey) };
       statusLine.textContent = 'Decrypting archive locally…';
       let gzBuf;
       try {
@@ -277,15 +375,12 @@
       } catch (_) {
         throw new Error('Incorrect passphrase. Please try again.');
       }
-      try {
-        if (rememberChk.checked) {
-          localStorage.setItem(STORAGE_KEY, storeVal);
-          sessionStorage.removeItem(STORAGE_KEY);
-        } else {
-          sessionStorage.setItem(STORAGE_KEY, storeVal);
-          localStorage.removeItem(STORAGE_KEY);
-        }
-      } catch (_) {}
+      await saveKey(storeObj, rememberChk.checked);
+      if (window.PasswordCredential && navigator.credentials && typeof navigator.credentials.store === 'function') {
+        try {
+          await navigator.credentials.store(new window.PasswordCredential({ id: 'archive', password: pass }));
+        } catch (_) {}
+      }
       statusLine.textContent = 'Unpacking interactive explorer…';
       const bundle = JSON.parse(await gunzipToText(gzBuf));
       const keyScript = bundle.mediaKeyB64
@@ -305,7 +400,7 @@
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 
-  tryAutoUnlock();
+  tryAutoUnlock(false);
 })();
 </script>
 </body>
