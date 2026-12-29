@@ -99,7 +99,7 @@
     <img class="gate-icon" src="./icons/icon.svg" alt="" />
     <div class="gate-head">
       <h1>Private Family Archive</h1>
-      <p>End-to-end encrypted archive. Enter the household passphrase to decrypt locally in your browser.</p>
+      <p>End-to-end encrypted archive. Enter your passphrase to decrypt locally in your browser.</p>
     </div>
     <form class="gate-form" id="unlockForm" action="./" method="post" autocomplete="on">
       <input type="text" name="username" value="archive" autocomplete="username" readonly tabindex="-1" aria-hidden="true" style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;overflow:hidden" />
@@ -124,7 +124,7 @@
 
 <script>
 (function () {
-  const VAULT_URL = './archive-vault.json';
+  const INDEX_URL = './vault-index.json';
   const STORAGE_KEY = 'familyArchive.vaultKey.v1';
   const IDB_NAME = 'familyArchiveVaultDB';
   const IDB_STORE = 'kv';
@@ -244,51 +244,84 @@
     return btoa(bin);
   }
   async function gunzipToText(buf) {
-    if (typeof DecompressionStream !== 'function') {
-      throw new Error('This browser does not support Web DecompressionStream (requires Safari 16.4+, Chrome 80+, or Firefox 113+).');
+    if (typeof DecompressionStream === 'function') {
+      const ds = new DecompressionStream('gzip');
+      const stream = new Blob([buf]).stream().pipeThrough(ds);
+      return await new Response(stream).text();
     }
-    const ds = new DecompressionStream('gzip');
-    const stream = new Blob([buf]).stream().pipeThrough(ds);
-    return await new Response(stream).text();
+    throw new Error('This browser does not support Web DecompressionStream (requires Safari 16.4+, Chrome 80+, or Firefox 113+).');
   }
 
-  let cachedEnvelope = null;
-  async function fetchEnvelope(forceRefresh) {
-    if (cachedEnvelope && !forceRefresh) return cachedEnvelope;
-    cachedEnvelope = null;
-    const resp = await fetch(VAULT_URL, { cache: 'no-cache' });
-    if (!resp.ok) throw new Error('Could not fetch encrypted vault file (' + resp.status + ').');
+  let cachedIndex = null;
+  async function fetchIndex(forceRefresh) {
+    if (cachedIndex && !forceRefresh) return cachedIndex;
+    cachedIndex = null;
+    const resp = await fetch(INDEX_URL, { cache: 'no-cache' });
+    if (!resp.ok) throw new Error('Could not load vault index (' + resp.status + ').');
     const parsed = await resp.json();
-    if (!parsed || !parsed.ct || !parsed.iv || !parsed.salt) {
-      throw new Error('Encrypted vault payload was incomplete.');
+    if (!parsed || !parsed.salt || !Array.isArray(parsed.slots) || !parsed.slots.length) {
+      throw new Error('Vault index format invalid.');
     }
-    cachedEnvelope = parsed;
-    return cachedEnvelope;
+    cachedIndex = parsed;
+    return cachedIndex;
   }
 
-  async function decryptAndMount(aesKey, envelope) {
+  async function unwrapMatchingSlot(kek, slots) {
+    const dec = new TextDecoder();
+    for (const slot of slots) {
+      if (!slot || !slot.iv || !slot.ct) continue;
+      try {
+        const plainBuf = await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: b64ToBytes(slot.iv) },
+          kek,
+          b64ToBytes(slot.ct)
+        );
+        const info = JSON.parse(dec.decode(plainBuf));
+        if (info && info.vaultUrl && info.vaultKeyB64) return info;
+      } catch (_) {
+        // Not this slot; try next
+      }
+    }
+    return null;
+  }
+
+  async function fetchDecryptAndMount(slotInfo) {
+    statusLine.textContent = 'Downloading encrypted archive…';
+    const resp = await fetch(slotInfo.vaultUrl, { cache: 'no-cache' });
+    if (!resp.ok) throw new Error('Could not fetch encrypted vault file (' + resp.status + ').');
+    const env = await resp.json();
+    if (!env || !env.ct || !env.iv) throw new Error('Encrypted vault payload was incomplete.');
+
     statusLine.textContent = 'Decrypting archive locally…';
+    const vaultKey = await crypto.subtle.importKey(
+      'raw', b64ToBytes(slotInfo.vaultKeyB64), { name: 'AES-GCM' }, false, ['decrypt']
+    );
     let gzBuf;
     try {
       gzBuf = await crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: b64ToBytes(envelope.iv) },
-        aesKey,
-        b64ToBytes(envelope.ct)
+        { name: 'AES-GCM', iv: b64ToBytes(env.iv) },
+        vaultKey,
+        b64ToBytes(env.ct)
       );
     } catch (_) {
-      throw new Error('Incorrect passphrase. Please try again.');
+      throw new Error('Vault decryption failed.');
     }
+
     statusLine.textContent = 'Unpacking interactive explorer…';
     const jsonText = await gunzipToText(gzBuf);
     const bundle = JSON.parse(jsonText);
     if (!bundle || typeof bundle.html !== 'string') {
       throw new Error('Vault payload format invalid.');
     }
-    // Inject wrapped media vault key into hydrated document
-    const keyScript = bundle.mediaKeyB64
-      ? '<script>window.__VAULT_MEDIA_KEY__=' + JSON.stringify(bundle.mediaKeyB64) + ';<\/script>'
-      : '';
-    const finalHtml = bundle.html.replace('</head>', keyScript + '</head>');
+
+    const mediaVaults = Array.isArray(bundle.mediaVaults) ? bundle.mediaVaults : [];
+    const tierVal = bundle.tier || slotInfo.tier || 'full';
+    const injectScript =
+      '<script>' +
+      'window.__VAULT_TIER__=' + JSON.stringify(tierVal) + ';' +
+      'window.__VAULT_MEDIA_VAULTS__=' + JSON.stringify(mediaVaults) + ';' +
+      '<\/script>';
+    const finalHtml = bundle.html.replace('</head>', injectScript + '</head>');
     document.open();
     document.write(finalHtml);
     document.close();
@@ -302,21 +335,27 @@
     try {
       unlockBtn.disabled = true;
       statusLine.textContent = 'Restoring remembered session…';
-      const env = await fetchEnvelope(!!forceRefresh);
-      if (env.salt !== saved.salt) {
+      const idx = await fetchIndex(!!forceRefresh);
+      if (idx.salt !== saved.salt) {
         await clearSavedKey();
         unlockBtn.disabled = false;
         showErr('Passphrase was rotated. Please enter the updated passphrase.');
         return;
       }
-      const aesKey = await crypto.subtle.importKey(
+      const kek = await crypto.subtle.importKey(
         'raw', b64ToBytes(saved.keyB64), { name: 'AES-GCM' }, false, ['decrypt']
       );
-      await decryptAndMount(aesKey, env);
+      const slotInfo = await unwrapMatchingSlot(kek, idx.slots);
+      if (!slotInfo) {
+        await clearSavedKey();
+        unlockBtn.disabled = false;
+        showErr('Saved unlock key no longer matches this archive. Please enter the passphrase.');
+        return;
+      }
+      await fetchDecryptAndMount(slotInfo);
     } catch (err) {
-      // Only wipe saved key on actual wrong-key decryption failure, NEVER on transient network/cache errors
       const msg = String(err && err.message || '');
-      if (msg.includes('Incorrect passphrase') || (err && err.name === 'OperationError')) {
+      if (msg.includes('Incorrect passphrase') || msg.includes('Vault decryption failed') || (err && err.name === 'OperationError')) {
         await clearSavedKey();
         showErr('Saved unlock key no longer matches this vault. Please enter the passphrase.');
       } else {
@@ -343,17 +382,17 @@
     }
     unlockBtn.disabled = true;
     try {
-      statusLine.textContent = 'Loading encrypted vault…';
-      const env = await fetchEnvelope(false);
+      statusLine.textContent = 'Loading encrypted vault index…';
+      const idx = await fetchIndex(false);
       statusLine.textContent = 'Deriving decryption key…';
       const baseKey = await crypto.subtle.importKey(
         'raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']
       );
-      const aesKey = await crypto.subtle.deriveKey(
+      const kek = await crypto.subtle.deriveKey(
         {
           name: 'PBKDF2',
-          salt: b64ToBytes(env.salt),
-          iterations: env.iter || 600000,
+          salt: b64ToBytes(idx.salt),
+          iterations: idx.iter || 600000,
           hash: 'SHA-256'
         },
         baseKey,
@@ -361,35 +400,20 @@
         true,
         ['decrypt']
       );
-      // Verify decryption BEFORE saving key to storage
-      const rawKey = new Uint8Array(await crypto.subtle.exportKey('raw', aesKey));
-      const storeObj = { salt: env.salt, keyB64: bytesToB64(rawKey) };
-      statusLine.textContent = 'Decrypting archive locally…';
-      let gzBuf;
-      try {
-        gzBuf = await crypto.subtle.decrypt(
-          { name: 'AES-GCM', iv: b64ToBytes(env.iv) },
-          aesKey,
-          b64ToBytes(env.ct)
-        );
-      } catch (_) {
+      const slotInfo = await unwrapMatchingSlot(kek, idx.slots);
+      if (!slotInfo) {
         throw new Error('Incorrect passphrase. Please try again.');
       }
+      // Verified match before saving KEK to storage
+      const rawKey = new Uint8Array(await crypto.subtle.exportKey('raw', kek));
+      const storeObj = { salt: idx.salt, keyB64: bytesToB64(rawKey) };
       await saveKey(storeObj, rememberChk.checked);
       if (window.PasswordCredential && navigator.credentials && typeof navigator.credentials.store === 'function') {
         try {
           await navigator.credentials.store(new window.PasswordCredential({ id: 'archive', password: pass }));
         } catch (_) {}
       }
-      statusLine.textContent = 'Unpacking interactive explorer…';
-      const bundle = JSON.parse(await gunzipToText(gzBuf));
-      const keyScript = bundle.mediaKeyB64
-        ? '<script>window.__VAULT_MEDIA_KEY__=' + JSON.stringify(bundle.mediaKeyB64) + ';<\/script>'
-        : '';
-      const finalHtml = bundle.html.replace('</head>', keyScript + '</head>');
-      document.open();
-      document.write(finalHtml);
-      document.close();
+      await fetchDecryptAndMount(slotInfo);
     } catch (err) {
       showErr(err.message || 'Unlock failed.');
       unlockBtn.disabled = false;

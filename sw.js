@@ -1,6 +1,6 @@
 // Offline-capable Service Worker for Private Family Archive PWA
-const CACHE_NAME = 'family-archive-shell-v2';
-const VAULT_CACHE = 'family-archive-vault-v1';
+const CACHE_NAME = 'family-archive-shell-v3';
+const VAULT_CACHE = 'family-archive-vault-v2';
 const SHELL_ASSETS = [
   './',
   './index.html',
